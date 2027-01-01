@@ -596,7 +596,7 @@ fn show_about_dialog(cat_id: &str) {
     let msg = format!(
         "Mochi Desk Cat v{}\n\n\
          Author: adjieputnug\n\
-         Contributors: Patricia Hamdoyo\n\
+         Contributors: ciagyu\n\
          License: MIT License\n\
          Style: Smooth chubby doodle calico inspired by @midnightzooomies & Desk Pet",
         env!("CARGO_PKG_VERSION")
