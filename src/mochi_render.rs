@@ -2320,3 +2320,152 @@ pub fn export_preview_sheet(path: &std::path::Path) -> std::io::Result<()> {
     }
     crate::png_icon::write_rgba_png(path, w as u32, h as u32, &rgba)
 }
+
+fn save_bgra_png(path: &std::path::Path, w: usize, h: usize, bgra: &[u8]) -> std::io::Result<()> {
+    let mut rgba = vec![0u8; w * h * 4];
+    for i in 0..(w * h) {
+        let b = bgra[i * 4] as u32;
+        let g = bgra[i * 4 + 1] as u32;
+        let r = bgra[i * 4 + 2] as u32;
+        let a = bgra[i * 4 + 3] as u32;
+        if a > 0 {
+            rgba[i * 4] = ((r * 255 + a / 2) / a).min(255) as u8;
+            rgba[i * 4 + 1] = ((g * 255 + a / 2) / a).min(255) as u8;
+            rgba[i * 4 + 2] = ((b * 255 + a / 2) / a).min(255) as u8;
+            rgba[i * 4 + 3] = a as u8;
+        }
+    }
+    crate::png_icon::write_rgba_png(path, w as u32, h as u32, &rgba)
+}
+
+/// Export full sprite-frame animations for all cat coats to a directory for the KDE lockscreen plugin.
+pub fn export_lockscreen_assets(out_dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let scale: u16 = 4;
+    let overlay_reserve: usize = 24;
+    let pet_w: usize = 32 * scale as usize;
+    let kb_w: usize = 40 * scale as usize;
+    let h: usize = 32 * scale as usize + overlay_reserve;
+
+    let save_pet = |dir: &std::path::Path, name: &str, cid: &str, pose: PetPose, extra: Option<u8>, t: f32| -> std::io::Result<()> {
+        let mut buf = vec![0u8; pet_w * h * 4];
+        draw_mochi_pet(&mut buf, pet_w, h, scale, overlay_reserve, cid, pose, false);
+        match extra {
+            Some(1) => {
+                draw_mochi_dizzy_stars(
+                    &mut buf,
+                    pet_w,
+                    h,
+                    16.0,
+                    (overlay_reserve as f32 / scale as f32) + 2.2,
+                    scale as f32,
+                    t,
+                );
+            }
+            Some(2) => {
+                let cross_y = 6.0 + (t * 3.5).sin() * 2.5;
+                draw_mochi_med_cross(&mut buf, pet_w, h, (20 * scale) as f32, cross_y, (scale as f32 - 1.0).max(1.5));
+            }
+            _ => {}
+        }
+        save_bgra_png(&dir.join(format!("{name}.png")), pet_w, h, &buf)
+    };
+
+    for &(cid, _) in CAT_MODELS {
+        let dir = out_dir.join(cid);
+        std::fs::create_dir_all(&dir)?;
+
+        // Idle Sit (breathing + blink + happy)
+        for i in 0..4usize {
+            let t = i as f32 * (PI * 2.0 / 4.0) / 2.6;
+            save_pet(&dir, &format!("sit_{i}"), cid, PetPose::Sit { t, squish: 0.0, blink: false, happy: false }, None, t)?;
+        }
+        save_pet(&dir, "sit_blink", cid, PetPose::Sit { t: 0.3, squish: 0.0, blink: true, happy: false }, None, 0.3)?;
+        save_pet(&dir, "sit_happy", cid, PetPose::Sit { t: 0.3, squish: 0.0, blink: false, happy: true }, None, 0.3)?;
+
+        // Typing Keyboard Cat (Sparkle face, alternating paw taps)
+        let kb_taps: [(f32, f32); 4] = [(0.9, 0.0), (0.0, 0.9), (0.7, 0.6), (0.0, 0.0)];
+        for (i, &(lt, rt)) in kb_taps.iter().enumerate() {
+            let mut buf = vec![0u8; kb_w * h * 4];
+            draw_mochi_keyboard_cat(&mut buf, kb_w, h, scale, overlay_reserve, cid, HeadExpr::Sparkle, i as f32 * 0.45, lt, rt, false);
+            save_bgra_png(&dir.join(format!("kb_{i}.png")), kb_w, h, &buf)?;
+        }
+
+        // Walk cycle (6 smooth frames)
+        for i in 0..6usize {
+            let phase = i as f32 * (PI * 2.0 / 6.0);
+            save_pet(&dir, &format!("walk_{i}"), cid, PetPose::Walk { phase, speed: 1.0 }, None, phase)?;
+        }
+
+        // Jump arc (3 frames)
+        for (i, &progress) in [0.15_f32, 0.5, 0.85].iter().enumerate() {
+            save_pet(&dir, &format!("jump_{i}"), cid, PetPose::Jump { progress }, None, progress)?;
+        }
+
+        // Sleep cycle (4 frames)
+        for i in 0..4usize {
+            let t = i as f32 * (PI * 2.0 / 4.0) / 2.0;
+            save_pet(&dir, &format!("sleep_{i}"), cid, PetPose::Sleep { t }, None, t)?;
+        }
+
+        // Video Popcorn cycle (6 frames covering reach, lift, munch, happy chew)
+        for (i, &cycle) in [0.08_f32, 0.25, 0.42, 0.58, 0.72, 0.88].iter().enumerate() {
+            save_pet(&dir, &format!("popcorn_{i}"), cid, PetPose::WatchPopcorn { cycle, t: i as f32 * 0.45 }, None, cycle)?;
+        }
+
+        // Music Dance cycle (4 frames)
+        for i in 0..4usize {
+            let beat = i as f32 * (PI * 2.0 / 4.0);
+            save_pet(&dir, &format!("dance_{i}"), cid, PetPose::SingDance { beat }, None, beat)?;
+        }
+
+        // Music Guitars: 0=Gibson Les Paul, 1=Telecaster, 2=Stratocaster
+        for model in 0u8..3 {
+            for i in 0..4usize {
+                let beat = i as f32 * (PI * 2.0 / 4.0);
+                save_pet(&dir, &format!("guitar{model}_{i}"), cid, PetPose::SingGuitar(model, beat), None, beat)?;
+            }
+        }
+
+        // Music DJ, Synth, Drum
+        for i in 0..4usize {
+            let beat = i as f32 * (PI * 2.0 / 4.0);
+            save_pet(&dir, &format!("dj_{i}"), cid, PetPose::SingDj(beat), None, beat)?;
+            save_pet(&dir, &format!("synth_{i}"), cid, PetPose::SingSynth(beat), None, beat)?;
+            save_pet(&dir, &format!("drum_{i}"), cid, PetPose::SingDrum(beat), None, beat)?;
+        }
+
+        // Fight cloud with emerging cat head/tail/paws (6 frames)
+        for i in 0..6usize {
+            let t = i as f32 * 0.16;
+            save_pet(&dir, &format!("fight_{i}"), cid, PetPose::Fight { t }, None, t)?;
+        }
+
+        // Injured dizzy @_@ counter-rotating eyes + orbiting stars (8 smooth frames)
+        for i in 0..8usize {
+            let t = i as f32 * ((PI * 2.0 / 4.5) / 8.0);
+            save_pet(&dir, &format!("injured_{i}"), cid, PetPose::Injured { t }, Some(1), t)?;
+        }
+
+        // BedRest with floating medical cross (4 frames)
+        for i in 0..4usize {
+            let t = i as f32 * (PI * 2.0 / 4.0) / 3.5;
+            save_pet(&dir, &format!("bed_{i}"), cid, PetPose::BedRest { t }, Some(2), t)?;
+        }
+    }
+
+    // Shared overlay icons
+    let mut heart = vec![0u8; 32 * 32 * 4];
+    draw_mochi_heart(&mut heart, 32, 32, 2.0, 2.0, 2.8);
+    save_bgra_png(&out_dir.join("heart.png"), 32, 32, &heart)?;
+
+    let mut zzz = vec![0u8; 48 * 40 * 4];
+    draw_mochi_zzz(&mut zzz, 48, 40, 2.0, 2.0, 3.2);
+    save_bgra_png(&out_dir.join("zzz.png"), 48, 40, &zzz)?;
+
+    let mut note = vec![0u8; 48 * 40 * 4];
+    draw_mochi_notes(&mut note, 48, 40, 1.0, 10.0, 2.0, 4.0, 2.6);
+    save_bgra_png(&out_dir.join("note.png"), 48, 40, &note)?;
+
+    Ok(())
+}

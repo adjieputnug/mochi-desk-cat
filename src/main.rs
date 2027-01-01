@@ -2772,6 +2772,17 @@ fn main() {
                 }
                 return;
             }
+            "--export-lockscreen-assets" => {
+                let Some(out_dir) = args.next() else {
+                    eprintln!("--export-lockscreen-assets requires a directory path");
+                    std::process::exit(2);
+                };
+                if let Err(err) = export_lockscreen_assets(Path::new(&out_dir)) {
+                    eprintln!("Failed to export lockscreen assets: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             "--cat" => {
                 if let Some(val) = args.next() {
                     if CAT_MODELS.iter().any(|(id, _)| *id == val) {
