@@ -48,11 +48,6 @@ Log out and log back in for the group change to take effect.
 - Visual style inspired by **@midnightzooomies** — <https://www.instagram.com/reel/DgQYanaoaG7/>
 - Classic dust-cloud scuffle gag inspired by *Tom and Jerry* cartoon tropes.
 
-## Contributors
-
-- **adjieputnug** (Creator & Maintainer)
-- **Patricia Hamdoyo** (Contributor)
-
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
