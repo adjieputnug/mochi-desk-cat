@@ -1447,18 +1447,24 @@ pub fn draw_mochi_pet(
             let mouth_spot = (bcx - 0.8, 13.6);
             let shoulder = (bcx - 5.2, 19.8);
 
+            let watch_expr = if (t % 3.2) < 0.16 {
+                HeadExpr::Blink
+            } else {
+                HeadExpr::Sparkle
+            };
+
             let (front_paws, paw_tip, expr, cheek_puff, head_dx, head_dy, has_kernel) = if cyc < 0.22 {
-                (FrontPaws::Both, None, HeadExpr::Open, 0.0, 0.0, breath * 0.2, false)
+                (FrontPaws::Both, None, watch_expr, 0.12, 0.0, breath * 0.2, false)
             } else if cyc < 0.40 {
                 let u = smoothstep(0.22, 0.40, cyc);
                 let px = lerp(resting_paw.0, bucket_spot.0, u);
                 let py = lerp(resting_paw.1, bucket_spot.1, u) - (u * PI).sin() * 1.4;
-                (FrontPaws::RightOnly, Some((px, py)), HeadExpr::Open, 0.0, -0.4 * u, breath * 0.18, false)
+                (FrontPaws::RightOnly, Some((px, py)), watch_expr, 0.12, -0.4 * u, breath * 0.18, false)
             } else if cyc < 0.58 {
                 let u = smoothstep(0.40, 0.58, cyc);
                 let px = lerp(bucket_spot.0, mouth_spot.0, u);
                 let py = lerp(bucket_spot.1, mouth_spot.1, u) - (u * PI).sin() * 1.6;
-                (FrontPaws::RightOnly, Some((px, py)), HeadExpr::Open, 0.0, -0.4 * (1.0 - u), -0.2 * u, true)
+                (FrontPaws::RightOnly, Some((px, py)), watch_expr, 0.12, -0.4 * (1.0 - u), -0.2 * u, true)
             } else if cyc < 0.82 {
                 let u = (cyc - 0.58) / 0.24;
                 let chew_wave = (u * 3.0 * PI).sin();
@@ -1472,7 +1478,7 @@ pub fn draw_mochi_pet(
                 let start = (mouth_spot.0 - 0.2, mouth_spot.1 + 1.4);
                 let px = lerp(start.0, resting_paw.0, u);
                 let py = lerp(start.1, resting_paw.1, u);
-                (FrontPaws::RightOnly, Some((px, py)), HeadExpr::Open, 0.0, 0.0, breath * 0.18, false)
+                (FrontPaws::RightOnly, Some((px, py)), watch_expr, 0.12, 0.0, breath * 0.18, false)
             };
 
             draw_mochi_seated_body(
