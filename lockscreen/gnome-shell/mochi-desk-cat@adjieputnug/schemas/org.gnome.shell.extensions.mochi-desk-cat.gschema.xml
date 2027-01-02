@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.mochi-desk-cat" path="/org/gnome/shell/extensions/mochi-desk-cat/">
+    <key name="cat-count" type="i">
+      <default>2</default>
+      <summary>Number of cats</summary>
+      <description>Number of cats shown on the GNOME lock screen (1 to 6).</description>
+    </key>
+    <key name="cat-models" type="s">
+      <default>'white_calico,orange_white,black_calico,white_gray,black_white,black'</default>
+      <summary>Comma-separated cat models</summary>
+      <description>Coat model ID for each cat slot on the lock screen.</description>
+    </key>
+    <key name="cat-scale" type="i">
+      <default>4</default>
+      <summary>Sprite scale multiplier</summary>
+      <description>Scale factor for each cat sprite (2 to 6).</description>
+    </key>
+  </schema>
+</schemalist>

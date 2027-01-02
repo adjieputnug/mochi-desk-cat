@@ -1,0 +1,10 @@
+{
+  "uuid": "mochi-desk-cat@adjieputnug",
+  "name": "Mochi Desk Cat Lockscreen",
+  "description": "Animated chubby mochi-doodle cats with full animations directly on the GNOME Shell lock screen (unlock-dialog).",
+  "shell-version": ["45", "46", "47", "48"],
+  "session-modes": ["user", "unlock-dialog"],
+  "settings-schema": "org.gnome.shell.extensions.mochi-desk-cat",
+  "url": "https://github.com/adjieputnug/mochi-desk-cat",
+  "version": 1
+}

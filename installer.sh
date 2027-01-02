@@ -4,17 +4,26 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}"
 CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}"
+BIN_DIR="${HOME}/.local/bin"
 DESKTOP_DIR="${DATA_DIR}/applications"
 DESKTOP_FILE="${DESKTOP_DIR}/mochi-desk-cat.desktop"
+SCREENSAVER_DIR="${DESKTOP_DIR}/screensavers"
+SCREENSAVER_FILE="${SCREENSAVER_DIR}/mochi-desk-cat-screensaver.desktop"
 ICON_DIR="${DATA_DIR}/icons/hicolor/64x64/apps"
 ICON_FILE="${ICON_DIR}/mochi-desk-cat.png"
 AUTOSTART_DIR="${CONFIG_DIR}/autostart"
 AUTOSTART_FILE="${AUTOSTART_DIR}/mochi-desk-cat.desktop"
+KDE_WALLPAPER_DIR="${DATA_DIR}/plasma/wallpapers/com.adjieputnug.mochideskcat"
+GNOME_EXT_DIR="${DATA_DIR}/gnome-shell/extensions/mochi-desk-cat@adjieputnug"
+WALLPAPER_DIR="${DATA_DIR}/mochi-desk-cat"
+WALLPAPER_FILE="${WALLPAPER_DIR}/lockscreen-wallpaper.png"
 BIN="${SCRIPT_DIR}/target/release/mochi-desk-cat"
 MIN_RUST_MAJOR=1
 MIN_RUST_MINOR=85
 
 ENABLE_AUTOSTART=1
+INSTALL_LOCKSCREEN=0
+LOCKSCREEN_DE="auto"
 MODE="install"
 
 usage() {
@@ -24,26 +33,43 @@ Usage: ./installer.sh [OPTIONS]
 Universal Linux installer for Mochi Desk Cat.
 
 Options:
-  --no-autostart   Do not create an XDG autostart entry on login
-  --uninstall      Remove desktop launcher, icon, and autostart entry
-  -h, --help       Show this help message and exit
+  --no-autostart             Do not create an XDG autostart entry on login
+  --install-lockscreen       Install lockscreen/screensaver integration for your DE
+  --lockscreen-de <TARGET>   Target DE: auto (default), kde, gnome, x11, wlroots, or all
+  --uninstall                Remove desktop launcher, icon, autostart, and lockscreen files
+  -h, --help                 Show this help message and exit
 EOF
 }
 
-for arg in "$@"; do
-    case "${arg}" in
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --no-autostart)
             ENABLE_AUTOSTART=0
+            shift
+            ;;
+        --install-lockscreen)
+            INSTALL_LOCKSCREEN=1
+            shift
+            ;;
+        --lockscreen-de)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --lockscreen-de requires a value (auto|kde|gnome|x11|wlroots|all)." >&2
+                exit 1
+            fi
+            LOCKSCREEN_DE="$2"
+            INSTALL_LOCKSCREEN=1
+            shift 2
             ;;
         --uninstall)
             MODE="uninstall"
+            shift
             ;;
         -h|--help)
             usage
             exit 0
             ;;
         *)
-            echo "Error: Unknown option '${arg}'." >&2
+            echo "Error: Unknown option '$1'." >&2
             usage >&2
             exit 1
             ;;
@@ -65,10 +91,11 @@ refresh_desktop_caches() {
 }
 
 if [[ "${MODE}" == "uninstall" ]]; then
-    echo "==> Uninstalling Mochi Desk Cat desktop entries..."
-    rm -f "${DESKTOP_FILE}" "${AUTOSTART_FILE}" "${ICON_FILE}"
+    echo "==> Uninstalling Mochi Desk Cat desktop and lockscreen entries..."
+    rm -f "${DESKTOP_FILE}" "${AUTOSTART_FILE}" "${ICON_FILE}" "${SCREENSAVER_FILE}" "${BIN_DIR}/mochi-desk-cat"
+    rm -rf "${KDE_WALLPAPER_DIR}" "${GNOME_EXT_DIR}" "${WALLPAPER_DIR}"
     refresh_desktop_caches
-    echo "==> Done! Desktop launcher, autostart entry, and icon removed."
+    echo "==> Done! Desktop launcher, autostart entry, icon, and lockscreen integrations removed."
     exit 0
 fi
 
@@ -126,8 +153,7 @@ install_system_deps() {
         return 0
     fi
 
-    # NixOS uses ephemeral/declarative environments
-    if [[ -f /etc/NIXOS ]] || command -v nix-shell >/dev/null 2>&1 && ! command -v apt-get >/dev/null 2>&1 && ! command -v dnf >/dev/null 2>&1 && ! command -v pacman >/dev/null 2>&1; then
+    if [[ -f /etc/NIXOS ]] || (command -v nix-shell >/dev/null 2>&1 && ! command -v apt-get >/dev/null 2>&1 && ! command -v dnf >/dev/null 2>&1 && ! command -v pacman >/dev/null 2>&1); then
         if [[ "${need_linker}" -eq 1 ]] || ! rust_version_ok; then
             echo "==> Detected NixOS / Nix environment."
             echo "    Please enter a shell with the required tools, then re-run ./installer.sh:"
@@ -136,7 +162,6 @@ install_system_deps() {
         return 0
     fi
 
-    # Immutable OSTree-based distros (e.g., Fedora Silverblue/Kinoite, Universal Blue)
     if command -v rpm-ostree >/dev/null 2>&1 && [[ -e /run/ostree-booted ]]; then
         echo "==> Detected rpm-ostree (immutable Linux)."
         if [[ "${need_linker}" -eq 1 ]]; then
@@ -213,6 +238,88 @@ install_rustup_if_needed() {
     load_cargo_env
 }
 
+detect_lockscreen_targets() {
+    if [[ "${LOCKSCREEN_DE}" == "all" ]]; then
+        echo "kde gnome x11 wlroots"
+        return 0
+    elif [[ "${LOCKSCREEN_DE}" != "auto" ]]; then
+        echo "${LOCKSCREEN_DE}"
+        return 0
+    fi
+
+    local de="${XDG_CURRENT_DESKTOP:-} ${DESKTOP_SESSION:-}"
+    local de_lc
+    de_lc="$(echo "${de}" | tr '[:upper:]' '[:lower:]')"
+    local targets=""
+    if [[ "${de_lc}" == *"kde"* || "${de_lc}" == *"plasma"* ]]; then
+        targets="kde"
+    elif [[ "${de_lc}" == *"gnome"* ]]; then
+        targets="gnome"
+    elif [[ "${de_lc}" == *"xfce"* || "${de_lc}" == *"mate"* || "${de_lc}" == *"cinnamon"* ]]; then
+        targets="x11"
+    elif [[ "${de_lc}" == *"hyprland"* || "${de_lc}" == *"sway"* ]]; then
+        targets="wlroots"
+    else
+        targets="x11 wlroots"
+    fi
+    echo "${targets}"
+}
+
+install_lockscreen_integration() {
+    local target="$1"
+    case "${target}" in
+        kde)
+            echo "==> Installing KDE Plasma 6 lockscreen wallpaper plugin..."
+            rm -rf "${KDE_WALLPAPER_DIR}"
+            mkdir -p "$(dirname "${KDE_WALLPAPER_DIR}")"
+            cp -r "${SCRIPT_DIR}/lockscreen/kde-plasma6/com.adjieputnug.mochideskcat" "${KDE_WALLPAPER_DIR}"
+            "${BIN}" --export-lockscreen-assets "${KDE_WALLPAPER_DIR}/contents/images"
+            echo "    Installed: ${KDE_WALLPAPER_DIR}"
+            echo "    Enable in: System Settings -> Screen Locking -> Configure Appearance -> Mochi Desk Cat"
+            ;;
+        gnome)
+            echo "==> Installing GNOME Shell lockscreen extension (unlock-dialog)..."
+            rm -rf "${GNOME_EXT_DIR}"
+            mkdir -p "$(dirname "${GNOME_EXT_DIR}")"
+            cp -r "${SCRIPT_DIR}/lockscreen/gnome-shell/mochi-desk-cat@adjieputnug" "${GNOME_EXT_DIR}"
+            "${BIN}" --export-lockscreen-assets "${GNOME_EXT_DIR}/assets"
+            if command -v glib-compile-schemas >/dev/null 2>&1; then
+                glib-compile-schemas "${GNOME_EXT_DIR}/schemas" || true
+            else
+                echo "Note: 'glib-compile-schemas' not found; install glib2 dev tools and re-run schema compilation."
+            fi
+            if command -v gnome-extensions >/dev/null 2>&1; then
+                gnome-extensions enable mochi-desk-cat@adjieputnug >/dev/null 2>&1 || true
+            fi
+            echo "    Installed: ${GNOME_EXT_DIR}"
+            echo "    Configure cat count & models in GNOME Extensions -> Mochi Desk Cat Lockscreen."
+            ;;
+        x11)
+            echo "==> Installing X11 lockscreen/screensaver module (XFCE / MATE / Cinnamon)..."
+            mkdir -p "${SCREENSAVER_DIR}"
+            sed "s|@EXEC_PATH@|${SCRIPT_DIR}/run.sh|g" \
+                "${SCRIPT_DIR}/lockscreen/x11-screensaver/mochi-desk-cat-screensaver.desktop.in" \
+                > "${SCREENSAVER_FILE}"
+            chmod 644 "${SCREENSAVER_FILE}"
+            echo "    Installed: ${SCREENSAVER_FILE}"
+            echo "    Select 'Mochi Desk Cat' inside xfce4-screensaver, mate-screensaver, or xscreensaver."
+            ;;
+        wlroots)
+            echo "==> Setting up Hyprland / Sway lockscreen wallpaper & pre-lock snippets..."
+            mkdir -p "${WALLPAPER_DIR}"
+            "${BIN}" --export-lockscreen-wallpaper "${WALLPAPER_FILE}" --count 3 --bg-color "#1b2230"
+            echo "    Wallpaper generated: ${WALLPAPER_FILE}"
+            echo "    Snippets available in: ${SCRIPT_DIR}/lockscreen/wlroots/"
+            echo "      - hyprlock-snippet.conf"
+            echo "      - hypridle-snippet.conf"
+            echo "      - swayidle-snippet.sh"
+            ;;
+        *)
+            echo "Warning: Unknown lockscreen target '${target}'. Valid values: kde, gnome, x11, wlroots, all." >&2
+            ;;
+    esac
+}
+
 # ---------------------------------------------------------------------------
 # 2. Check / install dependencies & Rust toolchain
 # ---------------------------------------------------------------------------
@@ -233,11 +340,13 @@ if ! has_linker; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Build optimized release binary
+# 3. Build optimized release binary & CLI symlink
 # ---------------------------------------------------------------------------
 echo "==> Building release binary..."
 (cd "${SCRIPT_DIR}" && cargo build --release)
 chmod +x "${SCRIPT_DIR}/run.sh"
+mkdir -p "${BIN_DIR}"
+ln -sf "${SCRIPT_DIR}/run.sh" "${BIN_DIR}/mochi-desk-cat"
 
 # ---------------------------------------------------------------------------
 # 4. Export Start Menu icon & register XDG desktop/autostart entries
@@ -282,10 +391,19 @@ else
     echo "==> Skipped autostart entry (--no-autostart)."
 fi
 
+# ---------------------------------------------------------------------------
+# 5. Optional Multi-DE Lockscreen / Screensaver integration
+# ---------------------------------------------------------------------------
+if [[ "${INSTALL_LOCKSCREEN}" -eq 1 ]]; then
+    for target in $(detect_lockscreen_targets); do
+        install_lockscreen_integration "${target}"
+    done
+fi
+
 refresh_desktop_caches
 
 # ---------------------------------------------------------------------------
-# 5. Helpful Wayland tip
+# 6. Helpful Wayland tip
 # ---------------------------------------------------------------------------
 CURRENT_USER="${USER:-$(id -un)}"
 if ! id -nG "${CURRENT_USER}" 2>/dev/null | tr ' ' '\n' | grep -qx "input"; then

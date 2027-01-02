@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Mochi Desk Cat
+Comment=Smooth chubby mochi-doodle cats lockscreen/screensaver module
+Exec=@EXEC_PATH@ --screensaver --count 2
+TryExec=@EXEC_PATH@
+StartupNotify=false
+Terminal=false
+Type=Application
+Categories=Screensaver;
+OnlyShowIn=XFCE;MATE;X-Cinnamon;GNOME;
