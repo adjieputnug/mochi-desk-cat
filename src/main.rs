@@ -330,6 +330,7 @@ struct CatTray {
     tx: Sender<TrayCmd>,
     icon: Icon,
     autostart: bool,
+    lockscreen: LockscreenConfig,
 }
 
 impl ksni::Tray for CatTray {
@@ -570,35 +571,114 @@ impl ksni::Tray for CatTray {
             Submenu {
                 label: "Lockscreen".into(),
                 icon_name: "system-lock-screen".into(),
-                submenu: vec![
-                    StandardItem {
-                        label: "Open Lockscreen Settings".into(),
-                        icon_name: "configure".into(),
-                        activate: Box::new(|_this: &mut Self, _| {
-                            open_lockscreen_settings();
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                    StandardItem {
-                        label: "Install / Update Lockscreen".into(),
-                        icon_name: "view-refresh".into(),
-                        activate: Box::new(|_this: &mut Self, _| {
-                            run_lockscreen_installer();
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                    StandardItem {
-                        label: "Preview Lockscreen".into(),
-                        icon_name: "view-preview".into(),
-                        activate: Box::new(|this: &mut Self, _| {
-                            preview_lockscreen(this.cat_count, this.cfg.scale);
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                ],
+                submenu: {
+                    let count_items: Vec<MenuItem<Self>> = (1usize..=6)
+                        .map(|n| {
+                            CheckmarkItem {
+                                label: if n == 1 { "1 Cat".into() } else { format!("{n} Cats") },
+                                checked: self.lockscreen.cat_count == n,
+                                activate: Box::new(move |this: &mut Self, _| {
+                                    this.lockscreen.cat_count = n;
+                                    save_lockscreen_config(&this.lockscreen);
+                                }),
+                                ..Default::default()
+                            }
+                            .into()
+                        })
+                        .collect();
+
+                    let ls_scale_items: Vec<MenuItem<Self>> = (2u16..=6)
+                        .map(|s| {
+                            CheckmarkItem {
+                                label: format!("{s}x"),
+                                checked: self.lockscreen.cat_scale == s,
+                                activate: Box::new(move |this: &mut Self, _| {
+                                    this.lockscreen.cat_scale = s;
+                                    save_lockscreen_config(&this.lockscreen);
+                                }),
+                                ..Default::default()
+                            }
+                            .into()
+                        })
+                        .collect();
+
+                    let model_submenus: Vec<MenuItem<Self>> = (0..self.lockscreen.cat_count.clamp(1, 6))
+                        .map(|slot| {
+                            let cur_model = self.lockscreen.cat_models[slot].clone();
+                            let choices: Vec<MenuItem<Self>> = CAT_MODELS
+                                .iter()
+                                .map(|&(cid, label)| {
+                                    let cid_owned = cid.to_string();
+                                    CheckmarkItem {
+                                        label: label.into(),
+                                        checked: cur_model == cid,
+                                        activate: Box::new(move |this: &mut Self, _| {
+                                            this.lockscreen.cat_models[slot] = cid_owned.clone();
+                                            save_lockscreen_config(&this.lockscreen);
+                                        }),
+                                        ..Default::default()
+                                    }
+                                    .into()
+                                })
+                                .collect();
+                            Submenu {
+                                label: format!("Cat {}", slot + 1),
+                                submenu: choices,
+                                ..Default::default()
+                            }
+                            .into()
+                        })
+                        .collect();
+
+                    vec![
+                        Submenu {
+                            label: "Number of Cats".into(),
+                            submenu: count_items,
+                            ..Default::default()
+                        }
+                        .into(),
+                        Submenu {
+                            label: "Scale".into(),
+                            submenu: ls_scale_items,
+                            ..Default::default()
+                        }
+                        .into(),
+                        Submenu {
+                            label: "Cat Models".into(),
+                            submenu: model_submenus,
+                            ..Default::default()
+                        }
+                        .into(),
+                        MenuItem::Separator,
+                        StandardItem {
+                            label: "Open Lockscreen Settings".into(),
+                            icon_name: "configure".into(),
+                            activate: Box::new(|_this: &mut Self, _| {
+                                open_lockscreen_settings();
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Install / Update Lockscreen".into(),
+                            icon_name: "view-refresh".into(),
+                            activate: Box::new(|_this: &mut Self, _| {
+                                run_lockscreen_installer();
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Preview Lockscreen".into(),
+                            icon_name: "view-preview".into(),
+                            activate: Box::new(|this: &mut Self, _| {
+                                preview_lockscreen(&this.lockscreen);
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    ]
+                },
                 ..Default::default()
             }
             .into(),
@@ -799,7 +879,213 @@ fn run_lockscreen_installer() {
     });
 }
 
-fn preview_lockscreen(cat_count: usize, scale: u16) {
+const LOCKSCREEN_DEFAULT_MODELS: [&str; 6] = [
+    "white_calico",
+    "orange_white",
+    "black_calico",
+    "white_gray",
+    "black_white",
+    "black",
+];
+
+#[derive(Clone)]
+struct LockscreenConfig {
+    cat_count: usize,
+    cat_scale: u16,
+    cat_models: [String; 6],
+}
+
+impl Default for LockscreenConfig {
+    fn default() -> Self {
+        Self {
+            cat_count: 2,
+            cat_scale: 4,
+            cat_models: LOCKSCREEN_DEFAULT_MODELS.map(|s| s.to_string()),
+        }
+    }
+}
+
+impl LockscreenConfig {
+    fn models_csv(&self) -> String {
+        self.cat_models.join(",")
+    }
+
+    fn active_models_csv(&self) -> String {
+        self.cat_models[..self.cat_count.clamp(1, 6)].join(",")
+    }
+}
+
+fn parse_lockscreen_models_csv(csv: &str) -> [String; 6] {
+    let mut out = LOCKSCREEN_DEFAULT_MODELS.map(|s| s.to_string());
+    for (i, raw) in csv.split(',').take(6).enumerate() {
+        let candidate = raw.trim();
+        if CAT_MODELS.iter().any(|(id, _)| *id == candidate) {
+            out[i] = candidate.to_string();
+        }
+    }
+    out
+}
+
+fn parse_lockscreen_ini(content: &str) -> LockscreenConfig {
+    let mut cfg = LockscreenConfig::default();
+    let target_section = "[Greeter][Wallpaper][com.adjieputnug.mochideskcat][General]";
+    let mut in_section = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_section = trimmed == target_section;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            match k.trim() {
+                "CatCount" => {
+                    if let Ok(n) = v.trim().parse::<usize>() {
+                        cfg.cat_count = n.clamp(1, 6);
+                    }
+                }
+                "CatScale" => {
+                    if let Ok(s) = v.trim().parse::<u16>() {
+                        cfg.cat_scale = s.clamp(2, 6);
+                    }
+                }
+                "CatModels" => {
+                    cfg.cat_models = parse_lockscreen_models_csv(v.trim());
+                }
+                _ => {}
+            }
+        }
+    }
+    cfg
+}
+
+fn kscreenlockerrc_path() -> PathBuf {
+    let base = env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env::var("HOME").unwrap_or_default()).join(".config"));
+    base.join("kscreenlockerrc")
+}
+
+fn load_lockscreen_config() -> LockscreenConfig {
+    let de = current_de_lower();
+    if de.contains("gnome") {
+        let mut cfg = LockscreenConfig::default();
+        let read_gs = |key: &str| -> Option<String> {
+            let out = std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.shell.extensions.mochi-desk-cat", key])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&out.stdout).trim().trim_matches('\'').to_string())
+        };
+        if let Some(v) = read_gs("cat-count").and_then(|s| s.parse::<usize>().ok()) {
+            cfg.cat_count = v.clamp(1, 6);
+        }
+        if let Some(v) = read_gs("cat-scale").and_then(|s| s.parse::<u16>().ok()) {
+            cfg.cat_scale = v.clamp(2, 6);
+        }
+        if let Some(csv) = read_gs("cat-models") {
+            cfg.cat_models = parse_lockscreen_models_csv(&csv);
+        }
+        return cfg;
+    }
+
+    fs::read_to_string(kscreenlockerrc_path())
+        .map(|s| parse_lockscreen_ini(&s))
+        .unwrap_or_default()
+}
+
+fn save_lockscreen_config(cfg: &LockscreenConfig) {
+    let snapshot = cfg.clone();
+    thread::spawn(move || {
+        let count_str = snapshot.cat_count.clamp(1, 6).to_string();
+        let scale_str = snapshot.cat_scale.clamp(2, 6).to_string();
+        let models_csv = snapshot.models_csv();
+
+        // Sync KDE Plasma 6 kscreenlockerrc safely without touching BackgroundImage
+        for tool in ["kwriteconfig6", "kwriteconfig5"] {
+            let ok = std::process::Command::new(tool)
+                .args([
+                    "--file",
+                    "kscreenlockerrc",
+                    "--group",
+                    "Greeter",
+                    "--group",
+                    "Wallpaper",
+                    "--group",
+                    "com.adjieputnug.mochideskcat",
+                    "--group",
+                    "General",
+                    "--key",
+                    "CatCount",
+                    &count_str,
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                for (key, val) in [("CatScale", scale_str.as_str()), ("CatModels", models_csv.as_str())] {
+                    let _ = std::process::Command::new(tool)
+                        .args([
+                            "--file",
+                            "kscreenlockerrc",
+                            "--group",
+                            "Greeter",
+                            "--group",
+                            "Wallpaper",
+                            "--group",
+                            "com.adjieputnug.mochideskcat",
+                            "--group",
+                            "General",
+                            "--key",
+                            key,
+                            val,
+                        ])
+                        .status();
+                }
+                break;
+            }
+        }
+
+        // Sync GNOME Shell extension settings when available
+        let schema = "org.gnome.shell.extensions.mochi-desk-cat";
+        let _ = std::process::Command::new("gsettings")
+            .args(["set", schema, "cat-count", &count_str])
+            .status();
+        let _ = std::process::Command::new("gsettings")
+            .args(["set", schema, "cat-scale", &scale_str])
+            .status();
+        let _ = std::process::Command::new("gsettings")
+            .args(["set", schema, "cat-models", &models_csv])
+            .status();
+
+        // Regenerate wlroots static wallpaper if already installed
+        let data_dir = env::var("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(env::var("HOME").unwrap_or_default()).join(".local/share"));
+        let wall_path = data_dir.join("mochi-desk-cat").join("lockscreen-wallpaper.png");
+        if wall_path.is_file() {
+            let active: Vec<String> = snapshot.cat_models[..snapshot.cat_count.clamp(1, 6)].to_vec();
+            let _ = export_lockscreen_wallpaper(
+                &wall_path,
+                1920,
+                1080,
+                (0x1b, 0x22, 0x30),
+                &active,
+                snapshot.cat_scale.clamp(2, 6),
+            );
+        }
+    });
+}
+
+fn preview_lockscreen(ls: &LockscreenConfig) {
+    let cat_count = ls.cat_count.clamp(1, 6);
+    let scale = ls.cat_scale.clamp(2, 5);
+    let models_csv = ls.active_models_csv();
     thread::spawn(move || {
         let de = current_de_lower();
         if de.contains("kde") || de.contains("plasma") {
@@ -816,9 +1102,11 @@ fn preview_lockscreen(cat_count: usize, scale: u16) {
                 .args([
                     "--screensaver",
                     "--count",
-                    &cat_count.max(1).to_string(),
+                    &cat_count.to_string(),
+                    "--cats",
+                    &models_csv,
                     "--scale",
-                    &scale.clamp(2, 5).to_string(),
+                    &scale.to_string(),
                 ])
                 .spawn();
         }
@@ -3777,6 +4065,7 @@ fn main() {
         cat_count: startup_cats.len(),
         tx,
         autostart: is_autostart_enabled(),
+        lockscreen: load_lockscreen_config(),
     };
     let _tray_handle = tray.spawn();
     run_app(rx, cfg, startup_cats);
@@ -3841,5 +4130,26 @@ mod tests {
         assert_eq!(parse_xid("0X20"), Some(32));
         assert_eq!(parse_xid("12345"), Some(12345));
         assert_eq!(parse_xid("invalid"), None);
+    }
+
+    #[test]
+    fn parses_kde_kscreenlockerrc_lockscreen_config() {
+        let ini = "\
+[Greeter]
+WallpaperPlugin=com.adjieputnug.mochideskcat
+
+[Greeter][Wallpaper][com.adjieputnug.mochideskcat][General]
+BackgroundImage=file:///example/wall.png
+CatCount=4
+CatScale=5
+CatModels=black,white_calico,orange,white_gray,black_white,orange_white
+";
+        let cfg = parse_lockscreen_ini(ini);
+        assert_eq!(cfg.cat_count, 4);
+        assert_eq!(cfg.cat_scale, 5);
+        assert_eq!(cfg.cat_models[0], "black");
+        assert_eq!(cfg.cat_models[1], "white_calico");
+        assert_eq!(cfg.cat_models[2], "orange");
+        assert_eq!(cfg.cat_models[3], "white_gray");
     }
 }
