@@ -1,9 +1,9 @@
 [package]
 name = "mochi-desk-cat"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 license = "MIT"
-authors = ["adjieputnug", "Patricia Hamdoyo"]
+authors = ["adjieputnug", "ciagyu"]
 repository = "https://github.com/adjieputnug/mochi-desk-cat"
 description = "Ultra-lightweight smooth chubby doodle-style Desktop Pet & Keyboard Cat in Rust (x11rb + ksni)"
 
