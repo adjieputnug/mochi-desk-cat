@@ -567,6 +567,41 @@ impl ksni::Tray for CatTray {
             }
             .into(),
             MenuItem::Separator,
+            Submenu {
+                label: "Lockscreen".into(),
+                icon_name: "system-lock-screen".into(),
+                submenu: vec![
+                    StandardItem {
+                        label: "Open Lockscreen Settings".into(),
+                        icon_name: "configure".into(),
+                        activate: Box::new(|_this: &mut Self, _| {
+                            open_lockscreen_settings();
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                    StandardItem {
+                        label: "Install / Update Lockscreen".into(),
+                        icon_name: "view-refresh".into(),
+                        activate: Box::new(|_this: &mut Self, _| {
+                            run_lockscreen_installer();
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                    StandardItem {
+                        label: "Preview Lockscreen".into(),
+                        icon_name: "view-preview".into(),
+                        activate: Box::new(|this: &mut Self, _| {
+                            preview_lockscreen(this.cat_count, this.cfg.scale);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: "About".into(),
                 icon_name: "help-about".into(),
@@ -644,6 +679,149 @@ fn show_about_dialog(cat_id: &str) {
         let _ = std::process::Command::new("notify-send")
             .args(["-i", &icon_str, "About Mochi Desk Cat", &msg])
             .status();
+    });
+}
+
+fn find_project_dir() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let mut cur = exe.parent()?;
+    for _ in 0..4 {
+        if cur.join("installer.sh").is_file() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+fn notify_user(title: &str, body: &str) {
+    if std::process::Command::new("notify-send")
+        .args(["-i", "mochi-desk-cat", title, body])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    if std::process::Command::new("kdialog")
+        .args(["--title", title, "--passivepopup", body, "5"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let _ = std::process::Command::new("zenity")
+        .args(["--info", &format!("--title={title}"), "--no-markup", &format!("--text={body}")])
+        .status();
+}
+
+fn current_de_lower() -> String {
+    let xdg = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let sess = env::var("DESKTOP_SESSION").unwrap_or_default();
+    format!("{xdg} {sess}").to_lowercase()
+}
+
+fn try_spawn_cmd(program: &str, args: &[&str]) -> bool {
+    std::process::Command::new(program).args(args).spawn().is_ok()
+}
+
+fn open_lockscreen_settings() {
+    thread::spawn(|| {
+        let de = current_de_lower();
+        let opened = if de.contains("kde") || de.contains("plasma") {
+            try_spawn_cmd("kcmshell6", &["kcm_screenlocker"])
+                || try_spawn_cmd("systemsettings", &["kcm_screenlocker"])
+                || try_spawn_cmd("kcmshell5", &["kcm_screenlocker"])
+        } else if de.contains("gnome") {
+            try_spawn_cmd("gnome-extensions", &["prefs", "mochi-desk-cat@adjieputnug"])
+                || try_spawn_cmd("gnome-control-center", &["lock"])
+                || try_spawn_cmd("gnome-control-center", &["screen"])
+        } else if de.contains("xfce") {
+            try_spawn_cmd("xfce4-screensaver-preferences", &[])
+                || try_spawn_cmd("xscreensaver-demo", &[])
+        } else if de.contains("mate") {
+            try_spawn_cmd("mate-screensaver-preferences", &[])
+                || try_spawn_cmd("xscreensaver-demo", &[])
+        } else if de.contains("cinnamon") {
+            try_spawn_cmd("cinnamon-settings", &["screensaver"])
+                || try_spawn_cmd("xscreensaver-demo", &[])
+        } else if de.contains("hyprland") || de.contains("sway") {
+            if let Some(dir) = find_project_dir() {
+                let snippets = dir.join("lockscreen").join("wlroots");
+                let path_str = snippets.to_string_lossy().into_owned();
+                try_spawn_cmd("xdg-open", &[&path_str])
+            } else {
+                false
+            }
+        } else {
+            try_spawn_cmd("xscreensaver-demo", &[])
+        };
+
+        if !opened {
+            notify_user(
+                "Mochi Desk Cat Lockscreen",
+                "Could not open Lockscreen Settings automatically. Run './installer.sh --install-lockscreen' or check README.md for your DE.",
+            );
+        }
+    });
+}
+
+fn run_lockscreen_installer() {
+    thread::spawn(|| {
+        let Some(dir) = find_project_dir() else {
+            notify_user(
+                "Mochi Desk Cat Lockscreen",
+                "installer.sh was not found next to the application directory.",
+            );
+            return;
+        };
+        let script = dir.join("installer.sh");
+        match std::process::Command::new("bash")
+            .arg(&script)
+            .arg("--install-lockscreen")
+            .current_dir(&dir)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                notify_user(
+                    "Mochi Desk Cat Lockscreen",
+                    "Lockscreen integration installed! Right-click tray -> Lockscreen -> Open Lockscreen Settings to customize.",
+                );
+            }
+            _ => {
+                notify_user(
+                    "Mochi Desk Cat Lockscreen",
+                    "Failed to run installer.sh --install-lockscreen. Please run it in a terminal to see details.",
+                );
+            }
+        }
+    });
+}
+
+fn preview_lockscreen(cat_count: usize, scale: u16) {
+    thread::spawn(move || {
+        let de = current_de_lower();
+        if de.contains("kde") || de.contains("plasma") {
+            let greet = ["/usr/libexec/kscreenlocker_greet", "/usr/lib/kscreenlocker_greet"]
+                .into_iter()
+                .find(|p| Path::new(p).is_file());
+            if let Some(bin) = greet {
+                let _ = std::process::Command::new(bin).arg("--testing").spawn();
+                return;
+            }
+        }
+        if let Ok(exe) = env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .args([
+                    "--screensaver",
+                    "--count",
+                    &cat_count.max(1).to_string(),
+                    "--scale",
+                    &scale.clamp(2, 5).to_string(),
+                ])
+                .spawn();
+        }
     });
 }
 

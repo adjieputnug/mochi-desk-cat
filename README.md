@@ -37,6 +37,11 @@ Launch **Mochi Desk Cat** from your application menu or run:
 
 ## Multi-DE Lockscreen & Screensaver Support
 
+You can access lockscreen features directly by right-clicking the system tray icon → **Lockscreen**:
+- **Open Lockscreen Settings** — Opens your desktop environment's lockscreen/screensaver settings UI.
+- **Install / Update Lockscreen** — Runs `./installer.sh --install-lockscreen` for your current DE.
+- **Preview Lockscreen** — Previews the lockscreen animation (`kscreenlocker_greet --testing` on KDE Plasma 6, or fullscreen `--screensaver` elsewhere).
+
 Mochi Desk Cat supports lockscreen/screensaver integration across major Linux Desktop Environments & Compositors:
 
 | Desktop Environment | Integration | Features |
