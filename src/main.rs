@@ -2716,18 +2716,676 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
     }
 }
 
+fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+    let hex = s.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn parse_xid(s: &str) -> Option<Window> {
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    }
+}
+
+struct SsCat {
+    cat_id: String,
+    x: f32,
+    y: f32,
+    prev_rect: (i32, i32, i32, i32),
+    dir: i32,
+    mode: u8, // 0=walk, 1=sit, 2=kb, 3=jump, 4=sleep, 5=popcorn, 6..12=music, 13=fight, 14=injured, 15=bed
+    state_ticks: i32,
+    walk_phase: f32,
+    anim_offset: f32,
+    heart_ticks: i32,
+    jump_start_x: f32,
+    jump_target_x: f32,
+    jump_step: i32,
+    jump_total: i32,
+    fight_ticks: i32,
+    fight_center: (f32, f32),
+    fight_word: &'static str,
+    fight_opp: Option<usize>,
+    fight_loser: bool,
+    fight_count: u32,
+    fight_cooldown: i32,
+    injured_ticks: i32,
+    bed_ticks: i32,
+    caring_for: Option<usize>,
+    bubble_text: &'static str,
+    bubble_ticks: i32,
+    bubble_colors: ((u8, u8, u8, u8), (u8, u8, u8, u8)),
+    music_idx: usize,
+}
+
+fn blit_rect_strips(
+    conn: &impl Connection,
+    win: Window,
+    gc: Gcontext,
+    depth: u8,
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    bgra: &[u8],
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let max_rows = (200_000 / (w * 4).max(1)).clamp(1, h);
+    let mut row = 0usize;
+    while row < h {
+        let chunk_h = max_rows.min(h - row);
+        let start = row * w * 4;
+        let end = (row + chunk_h) * w * 4;
+        let _ = conn.put_image(
+            ImageFormat::Z_PIXMAP,
+            win,
+            gc,
+            w as u16,
+            chunk_h as u16,
+            x as i16,
+            (y + row as i32) as i16,
+            0,
+            depth,
+            &bgra[start..end],
+        );
+        row += chunk_h;
+    }
+}
+
+/// Run Mochi Desk Cat in X11 lockscreen/screensaver mode:
+/// - Embedded inside `xscreensaver`, `xfce4-screensaver`, or `mate-screensaver` via `-window-id` / `XSCREENSAVER_WINDOW`.
+/// - Standalone fullscreen for Wayland pre-lock (`hypridle`, `swayidle`, GNOME).
+fn run_screensaver(cat_ids: Vec<String>, scale: u16, bg_rgb: (u8, u8, u8), embed_win: Option<Window>) {
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        eprintln!("mochi-desk-cat: cannot connect to X11 display for screensaver mode");
+        return;
+    };
+    let screen = &conn.setup().roots[screen_num];
+    let depth = screen.root_depth;
+    let bg_pixel = ((bg_rgb.0 as u32) << 16) | ((bg_rgb.1 as u32) << 8) | (bg_rgb.2 as u32);
+
+    let (win, mut win_w, mut win_h, standalone) = if let Some(ewin) = embed_win {
+        let (w, h) = conn
+            .get_geometry(ewin)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|g| (g.width as i32, g.height as i32))
+            .unwrap_or((screen.width_in_pixels as i32, screen.height_in_pixels as i32));
+        let _ = conn.change_window_attributes(
+            ewin,
+            &ChangeWindowAttributesAux::new()
+                .background_pixel(bg_pixel)
+                .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::EXPOSURE),
+        );
+        let _ = conn.clear_area(false, ewin, 0, 0, w as u16, h as u16);
+        (ewin, w.max(128), h.max(128), false)
+    } else {
+        let sw = screen.width_in_pixels;
+        let sh = screen.height_in_pixels;
+        let Ok(wid) = conn.generate_id() else {
+            return;
+        };
+        let values = CreateWindowAux::new()
+            .background_pixel(bg_pixel)
+            .border_pixel(0)
+            .override_redirect(1)
+            .event_mask(
+                EventMask::KEY_PRESS
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::POINTER_MOTION
+                    | EventMask::STRUCTURE_NOTIFY
+                    | EventMask::EXPOSURE,
+            );
+        if conn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                wid,
+                screen.root,
+                0,
+                0,
+                sw,
+                sh,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &values,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let _ = conn.change_property8(
+            PropMode::REPLACE,
+            wid,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"Mochi Desk Cat Screensaver",
+        );
+        let _ = conn.map_window(wid);
+        (wid, sw as i32, sh as i32, true)
+    };
+
+    let Ok(gc) = conn.generate_id() else {
+        return;
+    };
+    let _ = conn.create_gc(gc, win, &CreateGCAux::new().foreground(bg_pixel).background(bg_pixel));
+    let _ = conn.poly_fill_rectangle(
+        win,
+        gc,
+        &[Rectangle {
+            x: 0,
+            y: 0,
+            width: win_w as u16,
+            height: win_h as u16,
+        }],
+    );
+    let _ = conn.flush();
+
+    let s = scale.clamp(2, 6);
+    let ov = OVERLAY_RESERVE_PX;
+    let sprite_h = 32 * s as usize + ov;
+    let mut rng = Rng::new();
+    let count = cat_ids.len().clamp(1, MAX_CATS);
+    let floor_y = |wh: i32| (wh - sprite_h as i32 - 20 + s as i32 * 2).max(16) as f32;
+
+    let mut cats: Vec<SsCat> = (0..count)
+        .map(|i| {
+            let init_mode = match i % 6 {
+                0 => 2,
+                1 => 0,
+                2 => 5,
+                3 => 7,
+                4 => 6,
+                _ => 1,
+            };
+            let w = if init_mode == 2 { 40 * s as i32 } else { 32 * s as i32 };
+            let span = (win_w - w - 40).max(120);
+            let sx = if count <= 1 {
+                ((win_w - w) / 2).max(0) as f32
+            } else {
+                (20 + (i as i32 * span) / (count as i32 - 1)) as f32
+            };
+            let sy = floor_y(win_h);
+            SsCat {
+                cat_id: cat_ids[i].clone(),
+                x: sx,
+                y: sy,
+                prev_rect: (sx as i32, sy as i32, w, sprite_h as i32),
+                dir: if i % 2 == 0 { 1 } else { -1 },
+                mode: init_mode,
+                state_ticks: 70 + (i as i32) * 25,
+                walk_phase: i as f32 * 0.9,
+                anim_offset: i as f32 * 1.13,
+                heart_ticks: 0,
+                jump_start_x: sx,
+                jump_target_x: sx,
+                jump_step: 0,
+                jump_total: 24,
+                fight_ticks: 0,
+                fight_center: (sx, sy),
+                fight_word: "POW!",
+                fight_opp: None,
+                fight_loser: false,
+                fight_count: 0,
+                fight_cooldown: 60 + (i as i32) * 35,
+                injured_ticks: 0,
+                bed_ticks: 0,
+                caring_for: None,
+                bubble_text: "",
+                bubble_ticks: 0,
+                bubble_colors: ((34, 34, 46, 240), (255, 214, 70, 255)),
+                music_idx: i % 7,
+            }
+        })
+        .collect();
+
+    let start_time = Instant::now();
+    let mut first_motion: Option<(i16, i16)> = None;
+    let mut tick: u64 = 0;
+
+    'main_loop: loop {
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::KeyPress(_) | Event::ButtonPress(_) if standalone => break 'main_loop,
+                Event::MotionNotify(mn) if standalone => {
+                    if start_time.elapsed() > Duration::from_millis(600) {
+                        if let Some((fx, fy)) = first_motion {
+                            if (mn.event_x - fx).abs() > 24 || (mn.event_y - fy).abs() > 24 {
+                                break 'main_loop;
+                            }
+                        } else {
+                            first_motion = Some((mn.event_x, mn.event_y));
+                        }
+                    }
+                }
+                Event::ConfigureNotify(cn) => {
+                    let nw = (cn.width as i32).max(128);
+                    let nh = (cn.height as i32).max(128);
+                    if nw != win_w || nh != win_h {
+                        win_w = nw;
+                        win_h = nh;
+                        let _ = conn.poly_fill_rectangle(
+                            win,
+                            gc,
+                            &[Rectangle {
+                                x: 0,
+                                y: 0,
+                                width: win_w as u16,
+                                height: win_h as u16,
+                            }],
+                        );
+                    }
+                }
+                Event::Expose(_) => {
+                    let _ = conn.poly_fill_rectangle(
+                        win,
+                        gc,
+                        &[Rectangle {
+                            x: 0,
+                            y: 0,
+                            width: win_w as u16,
+                            height: win_h as u16,
+                        }],
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let fy = floor_y(win_h);
+        let fight_words = ["POW!", "BAM!", "BONK!", "RUSUH!", "MEOW!"];
+        let hurt_words = ["OUCH!", "ADUH!", "OWW!"];
+        let care_words = ["CARE!", "GET WELL!", "SORRY!", "OBAT!"];
+
+        // Clear old rects first
+        for c in &cats {
+            let (px, py, pw, ph) = c.prev_rect;
+            let _ = conn.poly_fill_rectangle(
+                win,
+                gc,
+                &[Rectangle {
+                    x: px.max(0) as i16,
+                    y: py.max(0) as i16,
+                    width: pw.max(0) as u16,
+                    height: ph.max(0) as u16,
+                }],
+            );
+        }
+
+        // Update state machine
+        let n = cats.len();
+        let mut new_fights: Vec<(usize, usize)> = Vec::new();
+        for i in 0..n {
+            if cats[i].heart_ticks > 0 {
+                cats[i].heart_ticks -= 1;
+            }
+            if cats[i].bubble_ticks > 0 {
+                cats[i].bubble_ticks -= 1;
+            }
+            if cats[i].fight_cooldown > 0 {
+                cats[i].fight_cooldown -= 1;
+            }
+
+            if cats[i].fight_ticks > 0 {
+                cats[i].fight_ticks -= 1;
+                let jx = rng.range_i32(-4, 4) as f32;
+                let jy = rng.range_i32(-3, 3) as f32;
+                let max_x = (win_w - 32 * s as i32).max(0) as f32;
+                cats[i].x = (cats[i].fight_center.0 + jx).clamp(0.0, max_x);
+                cats[i].y = (cats[i].fight_center.1 + jy).clamp(16.0, fy);
+                if cats[i].fight_ticks % 12 == 0 {
+                    cats[i].fight_word = fight_words[(rng.next_u64() as usize) % fight_words.len()];
+                    cats[i].bubble_text = cats[i].fight_word;
+                    cats[i].bubble_ticks = 14;
+                    cats[i].bubble_colors = ((210, 46, 46, 245), (255, 214, 70, 255));
+                }
+                if cats[i].fight_ticks == 0 {
+                    let opp = cats[i].fight_opp.take();
+                    let was_loser = cats[i].fight_loser;
+                    cats[i].fight_loser = false;
+                    cats[i].fight_cooldown = rng.range_i32(280, 420);
+                    if was_loser {
+                        cats[i].fight_count += 1;
+                        if cats[i].fight_count >= 2 {
+                            cats[i].fight_count = 0;
+                            cats[i].mode = 15;
+                            cats[i].bed_ticks = 260;
+                            cats[i].x = cats[i].fight_center.0.clamp(0.0, max_x);
+                            cats[i].y = cats[i].fight_center.1.clamp(16.0, fy);
+                            cats[i].bubble_text = if rng.f64() < 0.5 { "REST..." } else { "SICK..." };
+                            cats[i].bubble_ticks = 60;
+                            cats[i].bubble_colors = ((38, 56, 86, 240), (136, 184, 255, 255));
+                            if let Some(ct) = opp {
+                                if ct < n && ct != i && cats[ct].bed_ticks == 0 {
+                                    cats[ct].caring_for = Some(i);
+                                    cats[ct].mode = 0;
+                                    cats[ct].bubble_text = "CARE!";
+                                    cats[ct].bubble_ticks = 45;
+                                    cats[ct].bubble_colors = ((34, 84, 61, 240), (124, 242, 180, 255));
+                                }
+                            }
+                        } else {
+                            cats[i].mode = 14;
+                            cats[i].injured_ticks = 140;
+                            cats[i].bubble_text = hurt_words[(rng.next_u64() as usize) % hurt_words.len()];
+                            cats[i].bubble_ticks = 58;
+                            cats[i].bubble_colors = ((97, 32, 40, 240), (255, 155, 155, 255));
+                        }
+                    } else if cats[i].caring_for.is_none() {
+                        cats[i].mode = 0;
+                        cats[i].dir = if opp.map(|o| i < o).unwrap_or(false) { -1 } else { 1 };
+                        cats[i].state_ticks = 75;
+                    }
+                }
+                continue;
+            }
+
+            if cats[i].bed_ticks > 0 {
+                cats[i].bed_ticks -= 1;
+                if cats[i].bed_ticks == 0 {
+                    cats[i].mode = 1;
+                    cats[i].heart_ticks = 28;
+                    cats[i].bubble_text = if rng.f64() < 0.5 { "SEHAT!" } else { "HEALED!" };
+                    cats[i].bubble_ticks = 48;
+                    cats[i].bubble_colors = ((34, 84, 61, 240), (124, 242, 180, 255));
+                    cats[i].state_ticks = 55;
+                }
+                continue;
+            }
+
+            if cats[i].injured_ticks > 0 {
+                cats[i].injured_ticks -= 1;
+                if cats[i].injured_ticks == 0 {
+                    cats[i].mode = 1;
+                    cats[i].state_ticks = 45;
+                }
+                continue;
+            }
+
+            if let Some(pidx) = cats[i].caring_for {
+                if pidx >= n || cats[pidx].bed_ticks == 0 {
+                    cats[i].caring_for = None;
+                    cats[i].mode = 1;
+                    cats[i].heart_ticks = 24;
+                    cats[i].bubble_text = "YAY!";
+                    cats[i].bubble_ticks = 40;
+                    cats[i].state_ticks = 45;
+                } else {
+                    let px = cats[pidx].x;
+                    let py = cats[pidx].y;
+                    let pw = 32.0 * s as f32;
+                    let side_x = if px + pw * 2.0 + 12.0 <= win_w as f32 {
+                        px + pw - 8.0
+                    } else {
+                        (px - pw + 8.0).max(0.0)
+                    };
+                    let dx = side_x - cats[i].x;
+                    let dy = py - cats[i].y;
+                    let step = (s as f32 * 0.9).max(3.0);
+                    if dx.abs() <= step && dy.abs() <= step {
+                        cats[i].x = side_x;
+                        cats[i].y = py;
+                        cats[i].dir = if px >= cats[i].x { 1 } else { -1 };
+                        cats[i].mode = 1;
+                        if tick % 64 == 0 {
+                            cats[i].bubble_text = care_words[(rng.next_u64() as usize) % care_words.len()];
+                            cats[i].bubble_ticks = 42;
+                            cats[i].bubble_colors = ((34, 84, 61, 240), (124, 242, 180, 255));
+                            cats[i].heart_ticks = 22;
+                        }
+                    } else {
+                        cats[i].mode = 0;
+                        cats[i].dir = if dx >= 0.0 { 1 } else { -1 };
+                        cats[i].walk_phase += 0.28;
+                        cats[i].x += dx.clamp(-step, step);
+                        cats[i].y += dy.clamp(-step, step);
+                    }
+                }
+                continue;
+            }
+
+            if cats[i].mode == 3 {
+                cats[i].jump_step += 1;
+                let jp = (cats[i].jump_step as f32 / cats[i].jump_total.max(1) as f32).clamp(0.0, 1.0);
+                cats[i].x = cats[i].jump_start_x + (cats[i].jump_target_x - cats[i].jump_start_x) * jp;
+                cats[i].y = fy - 72.0 * 4.0 * jp * (1.0 - jp);
+                if jp >= 1.0 {
+                    cats[i].x = cats[i].jump_target_x;
+                    cats[i].y = fy;
+                    cats[i].mode = 1;
+                    cats[i].state_ticks = rng.range_i32(45, 90);
+                }
+                continue;
+            }
+
+            if cats[i].mode == 0 {
+                let step = (s as f32 * 0.72).max(2.2);
+                let mut nx = cats[i].x + cats[i].dir as f32 * step;
+                let max_x = (win_w - 32 * s as i32).max(0) as f32;
+                if nx <= 0.0 {
+                    nx = 0.0;
+                    cats[i].dir = 1;
+                } else if nx >= max_x {
+                    nx = max_x;
+                    cats[i].dir = -1;
+                }
+                cats[i].x = nx;
+                cats[i].y = fy;
+                cats[i].walk_phase += 0.28;
+            } else {
+                cats[i].y = fy;
+            }
+
+            cats[i].state_ticks -= 1;
+            if cats[i].state_ticks <= 0 {
+                let roll = rng.f64();
+                if roll < 0.24 {
+                    cats[i].mode = 0;
+                    cats[i].dir = if rng.f64() < 0.5 { -1 } else { 1 };
+                    cats[i].state_ticks = rng.range_i32(80, 160);
+                } else if roll < 0.36 {
+                    cats[i].mode = 2;
+                    cats[i].state_ticks = rng.range_i32(90, 170);
+                } else if roll < 0.48 {
+                    let hop_dx = if rng.f64() < 0.5 { -1.0 } else { 1.0 } * rng.range_i32(90, 210) as f32;
+                    let max_x = (win_w - 32 * s as i32).max(0) as f32;
+                    cats[i].jump_start_x = cats[i].x;
+                    cats[i].jump_target_x = (cats[i].x + hop_dx).clamp(0.0, max_x);
+                    cats[i].dir = if cats[i].jump_target_x >= cats[i].jump_start_x { 1 } else { -1 };
+                    cats[i].jump_step = 0;
+                    cats[i].mode = 3;
+                } else if roll < 0.58 {
+                    cats[i].mode = 5;
+                    cats[i].state_ticks = rng.range_i32(95, 160);
+                } else if roll < 0.78 {
+                    cats[i].music_idx = (cats[i].music_idx + rng.range_i32(1, 6) as usize) % 7;
+                    cats[i].mode = 6 + cats[i].music_idx as u8;
+                    cats[i].state_ticks = rng.range_i32(85, 160);
+                } else if roll < 0.89 {
+                    cats[i].mode = 4;
+                    cats[i].state_ticks = rng.range_i32(95, 165);
+                } else {
+                    cats[i].mode = 1;
+                    if rng.f64() < 0.55 {
+                        cats[i].heart_ticks = 28;
+                    }
+                    cats[i].state_ticks = rng.range_i32(60, 115);
+                }
+            }
+        }
+
+        // Check multi-cat collisions for Tom & Jerry dust-cloud fights
+        if n >= 2 {
+            for a in 0..n {
+                if cats[a].fight_ticks > 0 || cats[a].fight_cooldown > 0 || cats[a].caring_for.is_some() || cats[a].bed_ticks > 0 || cats[a].injured_ticks > 0 {
+                    continue;
+                }
+                if cats[a].mode != 0 && cats[a].mode != 1 {
+                    continue;
+                }
+                for b in (a + 1)..n {
+                    if cats[b].fight_ticks > 0 || cats[b].fight_cooldown > 0 || cats[b].caring_for.is_some() || cats[b].bed_ticks > 0 || cats[b].injured_ticks > 0 {
+                        continue;
+                    }
+                    if cats[b].mode != 0 && cats[b].mode != 1 {
+                        continue;
+                    }
+                    if (cats[a].x - cats[b].x).abs() < 78.0 && (cats[a].y - cats[b].y).abs() < 48.0 {
+                        if rng.f64() < 0.38 {
+                            new_fights.push((a, b));
+                        } else {
+                            cats[a].fight_cooldown = 90;
+                            cats[b].fight_cooldown = 90;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        for (a, b) in new_fights {
+            let mid_x = (cats[a].x + cats[b].x) * 0.5;
+            let mid_y = (cats[a].y + cats[b].y) * 0.5;
+            let sep = (32.0 * s as f32 * 0.1).max(10.0);
+            let max_x = (win_w - 32 * s as i32).max(0) as f32;
+            let a_loses = rng.f64() < 0.5;
+            let word = fight_words[(rng.next_u64() as usize) % fight_words.len()];
+            cats[a].mode = 13;
+            cats[a].fight_ticks = 56;
+            cats[a].fight_center = ((mid_x - sep).clamp(0.0, max_x), mid_y);
+            cats[a].dir = 1;
+            cats[a].fight_opp = Some(b);
+            cats[a].fight_loser = a_loses;
+            cats[a].fight_word = word;
+            cats[a].bubble_text = word;
+            cats[a].bubble_ticks = 16;
+            cats[a].bubble_colors = ((210, 46, 46, 245), (255, 214, 70, 255));
+
+            cats[b].mode = 13;
+            cats[b].fight_ticks = 56;
+            cats[b].fight_center = ((mid_x + sep).clamp(0.0, max_x), mid_y);
+            cats[b].dir = -1;
+            cats[b].fight_opp = Some(a);
+            cats[b].fight_loser = !a_loses;
+            cats[b].fight_word = word;
+            cats[b].bubble_text = word;
+            cats[b].bubble_ticks = 16;
+            cats[b].bubble_colors = ((210, 46, 46, 245), (255, 214, 70, 255));
+        }
+
+        // Render & blit each cat sprite over solid bg_rgb
+        let anim_t = start_time.elapsed().as_secs_f32();
+        for c in &mut cats {
+            let t = anim_t + c.anim_offset;
+            let beat = t * 5.2;
+            let cw = if c.mode == 2 { 40 * s as usize } else { 32 * s as usize };
+            let ch = sprite_h;
+            let mut buf = vec![0u8; cw * ch * 4];
+            match c.mode {
+                2 => {
+                    let expr = if (t % 3.2) < 0.16 { HeadExpr::Blink } else { HeadExpr::Sparkle };
+                    let wave = (t * 8.0).sin();
+                    draw_mochi_keyboard_cat(&mut buf, cw, ch, s, ov, &c.cat_id, expr, t, wave.max(0.0), (-wave).max(0.0), false);
+                }
+                13 => {
+                    draw_mochi_pet(&mut buf, cw, ch, s, ov, &c.cat_id, PetPose::Fight { t }, c.dir < 0);
+                    draw_fight_badge(&mut buf, cw, ch, tick / 2, c.fight_word);
+                }
+                15 => {
+                    draw_mochi_pet(&mut buf, cw, ch, s, ov, &c.cat_id, PetPose::BedRest { t }, false);
+                    let cross_y = 8.5 + (t * 3.5).sin() * 2.5;
+                    draw_mochi_med_cross(&mut buf, cw, ch, (20 * s) as f32, cross_y, (s as f32 - 1.0).max(1.5));
+                }
+                14 => {
+                    draw_mochi_pet(&mut buf, cw, ch, s, ov, &c.cat_id, PetPose::Injured { t }, c.dir < 0);
+                    draw_mochi_dizzy_stars(&mut buf, cw, ch, 16.0, (ov as f32 / s as f32) + 2.2, s as f32, t);
+                }
+                _ => {
+                    let (pose, flip) = match c.mode {
+                        0 => (PetPose::Walk { phase: c.walk_phase, speed: 1.0 }, c.dir < 0),
+                        3 => (PetPose::Jump { progress: (c.jump_step as f32 / c.jump_total.max(1) as f32).clamp(0.0, 1.0) }, c.dir < 0),
+                        4 => (PetPose::Sleep { t }, false),
+                        5 => (PetPose::WatchPopcorn { cycle: (t / 2.8).fract(), t }, false),
+                        6 => (PetPose::SingDance { beat }, false),
+                        7 => (PetPose::SingGuitar(0, beat), false),
+                        8 => (PetPose::SingGuitar(1, beat), false),
+                        9 => (PetPose::SingGuitar(2, beat), false),
+                        10 => (PetPose::SingDj(beat), false),
+                        11 => (PetPose::SingSynth(beat), false),
+                        12 => (PetPose::SingDrum(beat), false),
+                        _ => (PetPose::Sit { t, squish: 0.0, blink: (t % 3.2) < 0.16, happy: c.heart_ticks > 0 }, false),
+                    };
+                    draw_mochi_pet(&mut buf, cw, ch, s, ov, &c.cat_id, pose, flip);
+                    if c.heart_ticks > 0 && c.mode == 1 {
+                        draw_mochi_heart(&mut buf, cw, ch, (12 * s) as f32, (ov as f32 - 14.0).max(2.0), (s as f32 - 0.8).max(1.5));
+                    }
+                    if c.mode == 4 {
+                        draw_mochi_zzz(&mut buf, cw, ch, (22 * s) as f32, (ov as f32 - 28.0).max(2.0), (s as f32 - 0.8).max(1.5));
+                    }
+                    if (6..=12).contains(&c.mode) {
+                        let base_y = (ov as f32 / s as f32) + 4.5;
+                        draw_mochi_notes(&mut buf, cw, ch, 2.0, 22.0, base_y - (t * 4.0).sin().abs() * 2.2, base_y - (t * 4.0 + 1.5).sin().abs() * 2.2, s as f32);
+                    }
+                }
+            }
+
+            if c.bubble_ticks > 0 && !c.bubble_text.is_empty() && c.mode != 13 {
+                let tw = badge_width(c.bubble_text, 1);
+                let bx = ((cw as i32 - tw) / 2).max(2);
+                let by = (ov as i32 - 20).max(4);
+                draw_badge(&mut buf, cw, ch, bx, by, c.bubble_text, c.bubble_colors.0, c.bubble_colors.1, (255, 252, 240), 1);
+            }
+
+            // Composite onto opaque bg_rgb
+            for px in buf.chunks_exact_mut(4) {
+                let a = px[3] as u32;
+                let inv = 255 - a;
+                px[0] = (px[0] as u32 + bg_rgb.2 as u32 * inv / 255).min(255) as u8;
+                px[1] = (px[1] as u32 + bg_rgb.1 as u32 * inv / 255).min(255) as u8;
+                px[2] = (px[2] as u32 + bg_rgb.0 as u32 * inv / 255).min(255) as u8;
+                px[3] = 255;
+            }
+
+            let dx = c.x.round() as i32;
+            let dy = c.y.round() as i32;
+            blit_rect_strips(&conn, win, gc, depth, dx, dy, cw, ch, &buf);
+            c.prev_rect = (dx, dy, cw as i32, ch as i32);
+        }
+
+        let _ = conn.flush();
+        tick = tick.wrapping_add(1);
+        thread::sleep(Duration::from_millis(33));
+    }
+}
+
 fn print_help() {
     println!(
         "Mochi Desk Cat v{}\n\
          Usage: mochi-desk-cat [OPTIONS]\n\n\
          Options:\n\
-           --cat <MODEL>           Cat model ({})\n\
-           --cats <M1,M2>          Comma-separated list of cat models (1-20)\n\
-           --scale <2-5>           Pixel scale multiplier (default: 4)\n\
-           --count <1-20>          Number of cats to launch at startup (default: 1)\n\
-           --export-icon <PATH>    Export 64x64 cat PNG icon and exit\n\
-           --export-preview <PATH> Export multi-pose preview PNG sheet and exit\n\
-           -h, --help              Show this help message",
+           --cat <MODEL>                         Cat model ({})\n\
+           --cats <M1,M2>                        Comma-separated list of cat models (1-20)\n\
+           --scale <2-5>                         Pixel scale multiplier (default: 4)\n\
+           --count <1-20>                        Number of cats to launch at startup (default: 1)\n\
+           --screensaver                         Run in X11 lockscreen/screensaver mode\n\
+           -window-id, --window-id <XID>         Embed screensaver inside an X11 window ID\n\
+           --bg-color <#RRGGBB>                  Background color for screensaver/wallpaper (default: #1b2230)\n\
+           --export-icon <PATH>                  Export 64x64 cat PNG icon and exit\n\
+           --export-preview <PATH>               Export multi-pose preview PNG sheet and exit\n\
+           --export-lockscreen-assets <DIR>      Export animated PNG sprite frames for lockscreen plugins\n\
+           --export-lockscreen-wallpaper <PATH>  Export static lockscreen wallpaper PNG\n\
+           --width <W> --height <H>              Wallpaper dimensions (default: 1920x1080)\n\
+           -h, --help                            Show this help message",
         env!("CARGO_PKG_VERSION"),
         CAT_MODELS
             .iter()
@@ -2742,6 +3400,12 @@ fn main() {
     let mut cli_cat: Option<String> = None;
     let mut cli_cats: Option<Vec<String>> = None;
     let mut cli_count: Option<usize> = None;
+    let mut screensaver_mode = false;
+    let mut embed_window: Option<Window> = None;
+    let mut bg_rgb: (u8, u8, u8) = (0x1b, 0x22, 0x30);
+    let mut export_wallpaper_path: Option<String> = None;
+    let mut wall_w: usize = 1920;
+    let mut wall_h: usize = 1080;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -2782,6 +3446,42 @@ fn main() {
                     std::process::exit(1);
                 }
                 return;
+            }
+            "--export-lockscreen-wallpaper" => {
+                let Some(out_path) = args.next() else {
+                    eprintln!("--export-lockscreen-wallpaper requires a file path");
+                    std::process::exit(2);
+                };
+                export_wallpaper_path = Some(out_path);
+            }
+            "--screensaver" => {
+                screensaver_mode = true;
+            }
+            "-window-id" | "--window-id" => {
+                if let Some(val) = args.next() {
+                    embed_window = parse_xid(&val);
+                }
+            }
+            "--bg-color" => {
+                if let Some(val) = args.next() {
+                    if let Some(rgb) = parse_hex_color(&val) {
+                        bg_rgb = rgb;
+                    }
+                }
+            }
+            "--width" => {
+                if let Some(val) = args.next() {
+                    if let Ok(w) = val.parse::<usize>() {
+                        wall_w = w;
+                    }
+                }
+            }
+            "--height" => {
+                if let Some(val) = args.next() {
+                    if let Ok(h) = val.parse::<usize>() {
+                        wall_h = h;
+                    }
+                }
             }
             "--cat" => {
                 if let Some(val) = args.next() {
@@ -2829,40 +3529,64 @@ fn main() {
         }
     }
 
+    let mut rng = Rng::new();
+    let resolve_cats = |rng: &mut Rng| -> Vec<String> {
+        if let Some(ref list) = cli_cats {
+            list.clone()
+        } else if cli_cat.is_none() && cli_count.is_none() && !cfg_cats.is_empty() {
+            cfg_cats.iter().take(MAX_CATS).cloned().collect()
+        } else {
+            let count = cli_count.unwrap_or(1);
+            let first = cli_cat.clone().unwrap_or_else(|| cfg.cat_id.clone());
+            let mut out = vec![first];
+            for _ in 1..count {
+                if let Some(ref forced) = cli_cat {
+                    out.push(forced.clone());
+                } else {
+                    let used: HashSet<&str> = out.iter().map(|s| s.as_str()).collect();
+                    let avail: Vec<&str> = CAT_MODELS
+                        .iter()
+                        .map(|(id, _)| *id)
+                        .filter(|id| !used.contains(id))
+                        .collect();
+                    let pool: Vec<&str> = if avail.is_empty() {
+                        CAT_MODELS.iter().map(|(id, _)| *id).collect()
+                    } else {
+                        avail
+                    };
+                    out.push(pool[(rng.next_u64() as usize) % pool.len()].to_string());
+                }
+            }
+            out
+        }
+    };
+
+    if let Some(out_path) = export_wallpaper_path {
+        let cats = resolve_cats(&mut rng);
+        if let Err(err) = export_lockscreen_wallpaper(Path::new(&out_path), wall_w, wall_h, bg_rgb, &cats, cfg.scale) {
+            eprintln!("Failed to export lockscreen wallpaper: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if screensaver_mode {
+        if embed_window.is_none() {
+            if let Ok(env_xid) = env::var("XSCREENSAVER_WINDOW") {
+                embed_window = parse_xid(&env_xid);
+            }
+        }
+        let cats = resolve_cats(&mut rng);
+        run_screensaver(cats, cfg.scale, bg_rgb, embed_window);
+        return;
+    }
+
     let Some(_lock_file) = acquire_single_instance_lock() else {
         eprintln!("Mochi Desk Cat is already running.");
         return;
     };
 
-    let mut rng = Rng::new();
-    let startup_cats: Vec<String> = if let Some(list) = cli_cats {
-        list
-    } else if cli_cat.is_none() && cli_count.is_none() && !cfg_cats.is_empty() {
-        cfg_cats.into_iter().take(MAX_CATS).collect()
-    } else {
-        let count = cli_count.unwrap_or(1);
-        let first = cli_cat.clone().unwrap_or_else(|| cfg.cat_id.clone());
-        let mut out = vec![first.clone()];
-        for _ in 1..count {
-            if let Some(ref forced) = cli_cat {
-                out.push(forced.clone());
-            } else {
-                let used: HashSet<&str> = out.iter().map(|s| s.as_str()).collect();
-                let avail: Vec<&str> = CAT_MODELS
-                    .iter()
-                    .map(|(id, _)| *id)
-                    .filter(|id| !used.contains(id))
-                    .collect();
-                let pool: Vec<&str> = if avail.is_empty() {
-                    CAT_MODELS.iter().map(|(id, _)| *id).collect()
-                } else {
-                    avail
-                };
-                out.push(pool[(rng.next_u64() as usize) % pool.len()].to_string());
-            }
-        }
-        out
-    };
+    let startup_cats = resolve_cats(&mut rng);
 
     if let Some(first) = startup_cats.first() {
         cfg.cat_id = first.clone();
@@ -2928,5 +3652,16 @@ mod tests {
         let slot0 = compute_row_slot_x(0, 2, cat_w, screen_w);
         let slot1 = compute_row_slot_x(1, 2, cat_w, screen_w);
         assert_eq!(slot0 - slot1, 139);
+    }
+
+    #[test]
+    fn parses_hex_colors_and_x11_window_ids() {
+        assert_eq!(parse_hex_color("#1b2230"), Some((0x1b, 0x22, 0x30)));
+        assert_eq!(parse_hex_color("FF00AA"), Some((255, 0, 170)));
+        assert_eq!(parse_hex_color("#123"), None);
+        assert_eq!(parse_xid("0x1a0004f"), Some(0x1a0004f));
+        assert_eq!(parse_xid("0X20"), Some(32));
+        assert_eq!(parse_xid("12345"), Some(12345));
+        assert_eq!(parse_xid("invalid"), None);
     }
 }

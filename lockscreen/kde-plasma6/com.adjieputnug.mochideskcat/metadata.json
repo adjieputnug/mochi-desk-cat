@@ -1,0 +1,19 @@
+{
+    "KPackageStructure": "Plasma/Wallpaper",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "adjieputnug & ciagyu"
+            }
+        ],
+        "Category": "Graphics",
+        "Description": "Animated smooth chubby mochi-doodle cats with full animations on your KDE Plasma 6 lock screen or desktop",
+        "Icon": "mochi-desk-cat",
+        "Id": "com.adjieputnug.mochideskcat",
+        "License": "MIT",
+        "Name": "Mochi Desk Cat",
+        "Version": "1.2.0",
+        "Website": "https://github.com/adjieputnug/mochi-desk-cat"
+    },
+    "X-KDE-ParentApp": "org.kde.plasmashell"
+}

@@ -2469,3 +2469,122 @@ pub fn export_lockscreen_assets(out_dir: &std::path::Path) -> std::io::Result<()
 
     Ok(())
 }
+
+/// Export an opaque PNG lockscreen wallpaper with the requested cats arranged along the bottom row.
+/// Ideal for Hyprland (`hyprlock`), Sway (`swaylock`), GNOME, or any static lockscreen background.
+pub fn export_lockscreen_wallpaper(
+    path: &std::path::Path,
+    width: usize,
+    height: usize,
+    bg_rgb: (u8, u8, u8),
+    cat_ids: &[String],
+    scale: u16,
+) -> std::io::Result<()> {
+    let w = width.clamp(320, 7680);
+    let h = height.clamp(240, 4320);
+    let s = scale.clamp(2, 6);
+    let cats: Vec<&str> = if cat_ids.is_empty() {
+        vec![DEFAULT_CAT_ID]
+    } else {
+        cat_ids.iter().map(|c| c.as_str()).collect()
+    };
+
+    let mut bgra = vec![0u8; w * h * 4];
+    // Smooth subtle vertical gradient around bg_rgb with a soft ambient spotlight
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.35;
+    let max_dist = ((w as f32 * 0.65).powi(2) + (h as f32 * 0.65).powi(2)).sqrt();
+    for y in 0..h {
+        let vy = y as f32 / (h.max(1) as f32);
+        let shade = 1.12 - vy * 0.28;
+        let dy = y as f32 - cy;
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let glow = (1.0 - ((dx * dx + dy * dy).sqrt() / max_dist)).max(0.0) * 18.0;
+            let r = ((bg_rgb.0 as f32) * shade + glow).clamp(0.0, 255.0) as u8;
+            let g = ((bg_rgb.1 as f32) * shade + glow).clamp(0.0, 255.0) as u8;
+            let b = ((bg_rgb.2 as f32) * shade + glow).clamp(0.0, 255.0) as u8;
+            let idx = (y * w + x) * 4;
+            bgra[idx] = b;
+            bgra[idx + 1] = g;
+            bgra[idx + 2] = r;
+            bgra[idx + 3] = 255;
+        }
+    }
+
+    // Subtle floor horizon band near bottom
+    let overlay_reserve = 24usize;
+    let sprite_h = 32 * s as usize + overlay_reserve;
+    let floor_y = h.saturating_sub(sprite_h + (s as usize * 10).max(28));
+    let band_y = (floor_y + sprite_h - (s as usize * 4)).min(h);
+    for y in band_y..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            bgra[idx] = ((bgra[idx] as u16 * 84) / 100) as u8;
+            bgra[idx + 1] = ((bgra[idx + 1] as u16 * 84) / 100) as u8;
+            bgra[idx + 2] = ((bgra[idx + 2] as u16 * 84) / 100) as u8;
+        }
+    }
+
+    let count = cats.len();
+    let max_sprite_w = 40 * s as usize;
+    let step = (max_sprite_w * 92) / 100;
+    let total_w = if count <= 1 {
+        max_sprite_w
+    } else {
+        (count - 1) * step + max_sprite_w
+    };
+    let start_x = w.saturating_sub(total_w) / 2;
+
+    for (i, cid) in cats.iter().enumerate() {
+        let is_kb = i % 5 == 0;
+        let sw = if is_kb { 40 * s as usize } else { 32 * s as usize };
+        let mut cell = vec![0u8; sw * sprite_h * 4];
+        match i % 6 {
+            0 => draw_mochi_keyboard_cat(&mut cell, sw, sprite_h, s, overlay_reserve, cid, HeadExpr::Sparkle, 0.4, 0.85, 0.0, false),
+            1 => {
+                draw_mochi_pet(&mut cell, sw, sprite_h, s, overlay_reserve, cid, PetPose::SingGuitar(0, 1.1), false);
+                draw_mochi_notes(&mut cell, sw, sprite_h, 2.0, 22.0, 1.5, 0.5, s as f32 * 0.85);
+            }
+            2 => draw_mochi_pet(&mut cell, sw, sprite_h, s, overlay_reserve, cid, PetPose::WatchPopcorn { cycle: 0.35, t: 1.0 }, false),
+            3 => {
+                draw_mochi_pet(&mut cell, sw, sprite_h, s, overlay_reserve, cid, PetPose::SingDance { beat: 0.9 }, false);
+                draw_mochi_notes(&mut cell, sw, sprite_h, 2.0, 22.0, 0.8, 2.0, s as f32 * 0.85);
+            }
+            4 => draw_mochi_pet(&mut cell, sw, sprite_h, s, overlay_reserve, cid, PetPose::SingGuitar(1, 1.1), false),
+            _ => draw_mochi_pet(&mut cell, sw, sprite_h, s, overlay_reserve, cid, PetPose::Sit { t: 0.4, squish: 0.0, blink: false, happy: false }, false),
+        }
+
+        let ox = (start_x + i * step + (max_sprite_w - sw) / 2).min(w.saturating_sub(sw));
+        for y in 0..sprite_h {
+            let dy = floor_y + y;
+            if dy >= h {
+                break;
+            }
+            for x in 0..sw {
+                let dx = ox + x;
+                if dx >= w {
+                    break;
+                }
+                let src = (y * sw + x) * 4;
+                let a = cell[src + 3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                let dst = (dy * w + dx) * 4;
+                let inv = 255 - a;
+                bgra[dst] = (cell[src] as u32 + bgra[dst] as u32 * inv / 255).min(255) as u8;
+                bgra[dst + 1] = (cell[src + 1] as u32 + bgra[dst + 1] as u32 * inv / 255).min(255) as u8;
+                bgra[dst + 2] = (cell[src + 2] as u32 + bgra[dst + 2] as u32 * inv / 255).min(255) as u8;
+                bgra[dst + 3] = 255;
+            }
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    save_bgra_png(path, w, h, &bgra)
+}
